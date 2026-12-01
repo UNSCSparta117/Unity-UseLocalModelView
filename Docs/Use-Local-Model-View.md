@@ -29,7 +29,7 @@ Model 和 View 都带着世界平移。人和相机离原点很远时，单精�
 | 摄像机 | 仍是原来的摄像机，且必须是根节点的子物体 |
 | 蒙皮网格的可见像素 | 自定义 Shader，在根节点局部空间蒙皮后投影 |
 | 枪、配件等刚性网格 | 同一套局部矩阵；URP Lit 走自定义 PBR，专用 Shader 保留原材质 |
-| 阴影贴图里的投影 | 原来的 Renderer 以 Shadows Only 在世界空间投射 |
+| 阴影 | 场景投影仍由 Shadows Only 的原 Renderer 投进 URP 世界阴影图。自定义 Shader 的自身阴影来自一张相机相对的局部阴影图。保留原 Shader 的网格，在绘制期间改用本帧的相机相对级联矩阵，画完写回 |
 | 其他物体与环境 | URP 原有路径 |
 
 ## 每个顶点经过哪些坐标
@@ -67,9 +67,9 @@ URP Renderer 上要有 `CharacterLocalModelViewRendererFeature`。Feature 在两
 - 不透明：`BeforeRenderingOpaques`
 - 透明：`AfterRenderingTransparents`，让不写深度的瞄具和座舱玻璃画在枪口焰、烟雾和云之后
 
-CommandBuffer 内部把 `_WorldSpaceCameraPos` 设为 0，画完恢复，这样主光阴影淡出用的是相机相对距离。只有网格里存在需要保留原 Shader 的子材质时，才会把视图矩阵改成「相机在原点、旋转不变」，并用 URP 当帧的视图矩阵和未做 GPU 转换的投影矩阵还原。自定义 Shader 自己乘 `LocalMVP`，不读这次替换的视图矩阵。URP 下不透明和透明 Pass 共用同一份当帧缓冲，不会在 `beginCameraRendering` 里再构建一次。
+CommandBuffer 内部把 `_WorldSpaceCameraPos` 设为 0，画完恢复。保留原 Shader 的主光阴影淡出因此按相机相对距离计算。自定义 Shader 的自身阴影不走 URP 级联，没有这段淡出。只有网格里存在需要保留原 Shader 的子材质时，才会把视图矩阵改成「相机在原点、旋转不变」，并用 URP 当帧的视图矩阵和未做 GPU 转换的投影矩阵还原。自定义 Shader 自己乘 `LocalMVP`，不读这次替换的视图矩阵。URP 下不透明和透明 Pass 共用同一份当帧缓冲，不会在 `beginCameraRendering` 里再构建一次。不透明阶段如果有自定义 PBR，会先提交局部阴影 CommandBuffer；透明阶段只复用这张图。
 
-开启局部绘制后，被接管的 Renderer 改为 **Shadows Only**：彩色像素不再由它画，它仍负责投进阴影贴图。关掉 **Use Local Model View**，或 Feature 不可用时，阴影模式恢复原状。
+开启局部绘制后，被接管的 Renderer 改为 **Shadows Only**：彩色像素不再由它画，它仍负责投进 URP 的世界阴影图。这张图在大世界坐标里光栅，角色投到地面上的影子仍可能发飘。自定义 Shader 另渲一张 1024 的局部阴影图，只用来接收自身阴影。关掉 **Use Local Model View**，或 Feature 不可用时，阴影模式恢复原状。
 
 收集范围是根节点下的 `SkinnedMeshRenderer` 和 `MeshRenderer`。没有网格、不在根层级里、或者带 `CanvasRenderer` 的对象会跳过。判定按每张子材质分开：`TextMeshPro`、`UI/`、`Sprites/`、`Hidden/` 留原 Shader；Lit、Simple Lit、Baked Lit、Complex Lit 和 Standard 换成局部 PBR；其余专用 Shader 也留原材质。一个渲染器里如果全是被跳过的 Shader，就继续交给 URP。只要有一张子材质要接管，整份渲染器改为只投射阴影，被跳过的子材质仍用原 Shader 画在同一条相机相对路径里，避免弹药数字或仪表被 PBR 换掉。换枪、装卸配件后调用 `MarkRenderersDirty()`。不调用的话，下一帧用预先分配的列表核对渲染器数量、实例和启用状态。
 
@@ -85,7 +85,7 @@ CommandBuffer 内部把 `_WorldSpaceCameraPos` 设为 0，画完恢复，这样�
 - `Universal Render Pipeline/Complex Lit`
 - `Standard`
 
-片元使用 URP 的 `InitializeBRDFData`、`EnvironmentBRDF` 和 `LightingPhysicallyBased` 组成光照，不再调用 `UniversalFragmentPBR`。环境高光只来自这支 Shader 自己采样的反射立方体贴图，`_GlossyReflections` 关掉时这一项也不再叠加天空盒底色。主光阴影不在 CPU 上读回全局矩阵。着色器在当帧的 `_MainLightWorldToShadow` 上右乘 `_LocalCameraWorldPosition`，并把级联球心减去同一位置，因此不会吃到上一帧或另一台相机残留的矩阵。阴影淡出用 `length(positionRWS)`，因为有绘制的队列里 `_WorldSpaceCameraPos` 会临时写成 0。没有接入屏幕空间阴影变体，避免在没有深度预通道时采样到背后的地面。`LocalMVP` 使用当帧的 `GetProjectionMatrix()`，视图覆盖使用当帧的 `GetViewMatrix()`，从而和 TAA 抖动保持同一相位。
+片元使用 URP 的 `InitializeBRDFData`、`EnvironmentBRDF` 和 `LightingPhysicallyBased` 组成光照，不再调用 `UniversalFragmentPBR`。环境高光只来自这支 Shader 自己采样的反射立方体贴图，`_GlossyReflections` 关掉时这一项也不再叠加天空盒底色。主光自身阴影采样局部阴影图，着色器不再平移 `_MainLightWorldToShadow`。附加光阴影仍在着色器里把 URP 切片矩阵右乘相机位置。没有接入屏幕空间阴影变体，避免在没有深度预通道时采样到背后的地面。`LocalMVP` 使用当帧的 `GetProjectionMatrix()`，视图覆盖使用当帧的 `GetViewMatrix()`，从而和 TAA 抖动保持同一相位。
 
 `DrawMesh` 拿不到每个物体自己的附加光索引，所以这支 Shader 不开启 `_ADDITIONAL_LIGHTS`。附加光另传最多 8 盏，位置用 `UniversalRenderPipeline.InitializeLightConstants_Common` 编成 URP 的距离和锥角衰减，点光和聚光再减去相机位置，然后用 `LightingPhysicallyBased` 加上。附加光阴影仍按 URP 的阴影切片采样，并右乘相机平移。
 
@@ -124,16 +124,20 @@ LocalBoneMatrix = BoneToRoot × BindPose
 
 后坐力、晃动和开镜用局部姿势混合。面向远处敌人的朝向可以用世界方向；贴在镜头前的对准不能走世界坐标回写。Unity 的 `OnAnimatorIK` 和 Animation Rigging 默认把目标写成世界坐标，接入手部时要改成相对角色根的目标。这个组件不会替那些系统改写。
 
-## 主光阴影为什么还要平移
+## 主光阴影
 
-可见几何已经在相机相对坐标里。URP 当帧的阴影矩阵仍按真实世界坐标存放，而且是写进 CommandBuffer 的，CPU 侧的 `Shader.GetGlobal*` 在 `Submit` 之前读不到这一帧。所以平移放在着色器里，用本帧已经绑定的矩阵：
+可见几何在相机相对坐标里。URP 的级联矩阵按真实世界坐标存放，而且写在 CommandBuffer 里，CPU 上的 `Shader.GetGlobal*` 在提交前读不到本帧。
+
+保留原 Shader 的网格会采样这些全局矩阵。局部绘制开始前，用本帧的 `CullingResults.ComputeDirectionalShadowMatricesAndCullingPrimitives`（通过 `ShadowUtils.ExtractDirectionalLightMatrix`，参数与 URP 主光阴影 Pass 相同）重算级联。矩阵右乘 `Translate(相机世界坐标)`，级联球心减去同一位置，半径不动。绘制结束后把未平移的矩阵和球心写回去，场景里其他物体仍用世界空间阴影。自定义 Shader 不再对这组矩阵做一次平移，否则会偏两次。
 
 ```text
 worldToShadow × Translate(camera) × positionRWS
     = worldToShadow × worldPosition
 ```
 
-级联球心同样减去 `_LocalCameraWorldPosition`，半径不动。场景里其他物体仍使用 URP 原来的矩阵，这条绘制不会把它们改掉。阴影贴图本身仍由世界空间的原 Renderer 生成。这一步修正的是采样，不是阴影贴图的光栅化精度。
+这一步只让保留原 Shader 的采样和网格对齐。阴影图仍由世界空间的 Shadows Only Renderer 光栅，远距离下投到地面上的影子还可能闪。
+
+自定义 Shader 的自身阴影不采样这张世界阴影图。不透明阶段用同一套局部蒙皮和 `MeshToRoot`，沿主光方向对「相机在原点」的相对世界为每台相机渲一张 1024 正交阴影图，只给 `CharacterLocalModelView.shader` 采样。光源位置来自局部链上的相对原点，矩阵里没有大世界坐标。透明阶段复用这张图。附加光阴影仍采样 URP 的附加光阴影图，并在着色器里右乘相机位置。
 
 ## 如何开关
 
@@ -147,8 +151,8 @@ Renderer Feature 要留在 URP Renderer 上。多份画质 Renderer 同时存在
 ## 适用范围和限制
 
 - 自定义 Shader 的 PBR 覆盖反照率、法线、金属度、光滑度、遮蔽、自发光、主光、最多 8 盏附加光、球谐、单探针反射和雾。它不是完整的 `URP/Lit`。
-- 专用 Shader 走原材质和被临时替换的视图矩阵，适用于 Unlit、自发光，或不依赖实时阴影接收的材质。主光阴影的相机相对偏移只写在 `CharacterLocalModelView.shader` 里，全局阴影矩阵仍是世界空间；Shader Graph Lit 若留在这条分支，实时阴影会错位。它自己若不用 Unity 标准物体矩阵，而在顶点阶段另算位置，视图替换也帮不到它。
-- 彩色像素避开了大世界平移。阴影贴图仍在世界空间生成。
+- 专用 Shader 走原材质和被临时替换的视图矩阵，适用于 Unlit、自发光，或需要实时阴影的材质。绘制期间主光级联矩阵改成相机相对，画完写回。Shader Graph Lit 留在这条分支时，阴影和网格对齐；它采样的仍是世界空间阴影图，远距离下还可能闪。它自己若不用 Unity 标准物体矩阵，而在顶点阶段另算位置，视图替换也帮不到它。
+- 彩色像素避开了大世界平移。自定义 Shader 的自身阴影在局部空间生成。角色投到场景上的影子仍来自世界空间阴影图。
 - 只绘制组件 **Cameras** 数组里、并且挂在根节点下的相机。
 - 运行时用 `AddComponent` 挂上、且没有在 Inspector 里指定 Shader 时，独立包可能裁掉 `Shader.Find` 用到的 Shader。预制体上拖好 Shader，或把它放进 Always Included Shaders。
 - 骨骼上限 128，每顶点最多 4 个权重。
@@ -160,7 +164,7 @@ Renderer Feature 要留在 URP Renderer 上。多份画质 Renderer 同时存在
 ## 相关文件
 
 - `Assets/Scripts/Rendering/CharacterLocalModelView.cs`：收集网格、局部矩阵、PBR 材质、专用 Shader 绘制、光照数据。
-- `Assets/Scripts/Rendering/CharacterLocalModelViewRendererFeature.cs`：在 URP 的不透明阶段和透明物体之后提交 CommandBuffer。
+- `Assets/Scripts/Rendering/CharacterLocalModelViewRendererFeature.cs`：不透明阶段先提交局部阴影图，再提交彩色 CommandBuffer；透明物体之后只提交彩色缓冲。
 - `Assets/Scripts/Rendering/LocalSpacePose.cs`：根节点局部空间的姿势读取、写回和 Two-Bone IK。
-- `Assets/Shaders/CharacterLocalModelView.shader`：4 权重蒙皮、刚性 `MeshToRoot`、URP 的 `EnvironmentBRDF` / `LightingPhysicallyBased`，以及相机相对的主光阴影和附加光。
+- `Assets/Shaders/CharacterLocalModelView.shader`：4 权重蒙皮、刚性 `MeshToRoot`、URP 的 `EnvironmentBRDF` / `LightingPhysicallyBased`、局部自身阴影，以及相机相对的附加光阴影。
 - `Assets/Settings/OperationMaverick_UniversalRenderer.asset`：挂载 Renderer Feature 的 URP Renderer。

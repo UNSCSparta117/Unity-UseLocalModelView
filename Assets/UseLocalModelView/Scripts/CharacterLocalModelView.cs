@@ -13,6 +13,8 @@ public sealed class CharacterLocalModelView : MonoBehaviour
 {
     const int ShaderBoneCapacity = 128;
     const int ShaderAdditionalLightCapacity = 8;
+    const int MaxShadowCascades = 4;
+    const int SelfShadowResolution = 1024;
     static readonly List<CharacterLocalModelView> ActiveInstances = new List<CharacterLocalModelView>();
 
     internal static IList<CharacterLocalModelView> Instances { get { return ActiveInstances; } }
@@ -61,6 +63,8 @@ public sealed class CharacterLocalModelView : MonoBehaviour
         public Camera camera;
         public CommandBuffer opaque;
         public CommandBuffer transparent;
+        public CommandBuffer shadow;
+        public RenderTexture shadowMap;
     }
 
     static readonly int LocalMvpId = Shader.PropertyToID("_LocalMVP");
@@ -95,10 +99,34 @@ public sealed class CharacterLocalModelView : MonoBehaviour
     static readonly int LocalAdditionalLightColorId = Shader.PropertyToID("_LocalAdditionalLightColor");
     static readonly int LocalAdditionalLightAttenuationId = Shader.PropertyToID("_LocalAdditionalLightAttenuation");
     static readonly int LocalAdditionalLightSpotDirectionId = Shader.PropertyToID("_LocalAdditionalLightSpotDirection");
+    static readonly int MainLightWorldToShadowId = Shader.PropertyToID("_MainLightWorldToShadow");
+    static readonly int CascadeSphere0Id = Shader.PropertyToID("_CascadeShadowSplitSpheres0");
+    static readonly int CascadeSphere1Id = Shader.PropertyToID("_CascadeShadowSplitSpheres1");
+    static readonly int CascadeSphere2Id = Shader.PropertyToID("_CascadeShadowSplitSpheres2");
+    static readonly int CascadeSphere3Id = Shader.PropertyToID("_CascadeShadowSplitSpheres3");
+    static readonly int LocalSelfShadowMapId = Shader.PropertyToID("_LocalSelfShadowMap");
+    static readonly int LocalSelfShadowMatrixId = Shader.PropertyToID("_LocalSelfShadowMatrix");
+    static readonly int LocalSelfShadowEnabledId = Shader.PropertyToID("_LocalSelfShadowEnabled");
+    static readonly int LocalSelfShadowNormalBiasId = Shader.PropertyToID("_LocalSelfShadowNormalBias");
 
     readonly List<RendererEntry> renderers = new List<RendererEntry>();
     readonly List<CameraBuffers> cameraBuffers = new List<CameraBuffers>();
+    readonly Matrix4x4[] worldShadowMatrices = new Matrix4x4[MaxShadowCascades + 1];
+    readonly Matrix4x4[] relativeShadowMatrices = new Matrix4x4[MaxShadowCascades + 1];
+    readonly Vector4[] worldCascadeSpheres = new Vector4[MaxShadowCascades];
+    readonly Vector4[] relativeCascadeSpheres = new Vector4[MaxShadowCascades];
     MaterialPropertyBlock drawProperties;
+    Material selfShadowMaterial;
+    Matrix4x4 selfShadowMatrix = Matrix4x4.identity;
+    float selfShadowNormalBias;
+    bool selfShadowActive;
+    bool authoringShadowReady;
+    bool restoreUrpTargets;
+    int authoringCascadeCount;
+    Vector3 selfShadowRay = Vector3.down;
+    bool hasSelfShadowLight;
+    RTHandle urpColorTarget;
+    RTHandle urpDepthTarget;
 
     bool initialized;
     bool appliedLocalMode;
@@ -223,6 +251,13 @@ public sealed class CharacterLocalModelView : MonoBehaviour
         {
             Debug.LogError("Local ModelView shader was not found. The original aircraft renderers will remain enabled.", this);
             return false;
+        }
+
+        if (selfShadowMaterial == null)
+        {
+            selfShadowMaterial = new Material(localModelViewShader);
+            selfShadowMaterial.name = "Local ModelView Self Shadow";
+            selfShadowMaterial.hideFlags = HideFlags.HideAndDontSave;
         }
 
         if (!RefreshRenderers())
@@ -638,12 +673,15 @@ public sealed class CharacterLocalModelView : MonoBehaviour
 
             CameraBuffers buffers = new CameraBuffers();
             buffers.camera = camera;
+            buffers.shadow = new CommandBuffer();
+            buffers.shadow.name = "Character Local ModelView Self Shadow";
             buffers.opaque = new CommandBuffer();
             buffers.opaque.name = "Character Local ModelView Opaque";
             buffers.transparent = new CommandBuffer();
             buffers.transparent.name = "Character Local ModelView Transparent";
             if (GraphicsSettings.currentRenderPipeline == null)
             {
+                camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, buffers.shadow);
                 camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, buffers.opaque);
                 camera.AddCommandBuffer(CameraEvent.BeforeForwardAlpha, buffers.transparent);
             }
@@ -671,12 +709,15 @@ public sealed class CharacterLocalModelView : MonoBehaviour
             CameraBuffers buffers = cameraBuffers[i];
             if (buffers.camera != null)
             {
+                buffers.camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, buffers.shadow);
                 buffers.camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, buffers.opaque);
                 buffers.camera.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha, buffers.transparent);
             }
 
+            buffers.shadow.Release();
             buffers.opaque.Release();
             buffers.transparent.Release();
+            ReleaseShadowMap(buffers);
         }
 
         cameraBuffers.Clear();
@@ -736,6 +777,9 @@ public sealed class CharacterLocalModelView : MonoBehaviour
     void HandleCameraPreCull(Camera camera)
     {
         additionalLightCount = 0;
+        authoringShadowReady = false;
+        restoreUrpTargets = false;
+        CaptureBuiltinSelfShadowLight();
         BuildCameraDrawBuffers(camera, null, camera.worldToCameraMatrix, camera.projectionMatrix);
     }
 
@@ -751,6 +795,10 @@ public sealed class CharacterLocalModelView : MonoBehaviour
             return;
         }
 
+        authoringShadowReady = false;
+        restoreUrpTargets = true;
+        urpColorTarget = renderingData.cameraData.renderer.cameraColorTargetHandle;
+        urpDepthTarget = renderingData.cameraData.renderer.cameraDepthTargetHandle;
         additionalLightCount = 0;
         var visibleLights = renderingData.lightData.visibleLights;
         Vector3 cameraPosition = camera.transform.position;
@@ -804,6 +852,8 @@ public sealed class CharacterLocalModelView : MonoBehaviour
                 0f);
         }
 
+        CaptureUrpSelfShadowLight(ref renderingData);
+        authoringShadowReady = TryBuildAuthoringShadowConstants(ref renderingData, cameraPosition);
         BuildCameraDrawBuffers(
             camera,
             renderingData.cameraData.IsCameraProjectionMatrixFlipped(),
@@ -823,8 +873,10 @@ public sealed class CharacterLocalModelView : MonoBehaviour
 
         UpdateLightProbeCoefficients();
 
+        buffers.shadow.Clear();
         buffers.opaque.Clear();
         buffers.transparent.Clear();
+        selfShadowActive = false;
 
         if (!useLocalModelView || !Initialize())
         {
@@ -916,6 +968,21 @@ public sealed class CharacterLocalModelView : MonoBehaviour
 
         bool opaqueDraw = opaquePbr || opaqueAuthoring;
         bool transparentDraw = transparentPbr || transparentAuthoring;
+        if (opaquePbr || transparentPbr)
+        {
+            BuildSelfShadowBuffer(buffers, camera, localToRelativeWorld, relativeOrigin, restoreView, restoreProjection);
+        }
+
+        if (opaqueAuthoring && authoringShadowReady)
+        {
+            PushMainLightShadowGlobals(buffers.opaque, true);
+        }
+
+        if (transparentAuthoring && authoringShadowReady)
+        {
+            PushMainLightShadowGlobals(buffers.transparent, true);
+        }
+
         if (opaqueAuthoring)
         {
             BeginRelativeCamera(buffers.opaque, relativeView, restoreProjection);
@@ -924,6 +991,16 @@ public sealed class CharacterLocalModelView : MonoBehaviour
         if (transparentAuthoring)
         {
             BeginRelativeCamera(buffers.transparent, relativeView, restoreProjection);
+        }
+
+        if (opaquePbr)
+        {
+            BindSelfShadowGlobals(buffers.opaque, buffers.shadowMap);
+        }
+
+        if (transparentPbr)
+        {
+            BindSelfShadowGlobals(buffers.transparent, buffers.shadowMap);
         }
 
         if (opaqueDraw)
@@ -1036,6 +1113,424 @@ public sealed class CharacterLocalModelView : MonoBehaviour
         if (transparentAuthoring)
         {
             EndRelativeCamera(buffers.transparent, restoreView, restoreProjection);
+        }
+
+        if (opaqueAuthoring && authoringShadowReady)
+        {
+            PushMainLightShadowGlobals(buffers.opaque, false);
+        }
+
+        if (transparentAuthoring && authoringShadowReady)
+        {
+            PushMainLightShadowGlobals(buffers.transparent, false);
+        }
+    }
+
+    void CaptureBuiltinSelfShadowLight()
+    {
+        hasSelfShadowLight = false;
+        Light sun = RenderSettings.sun;
+        if (sun == null || sun.type != LightType.Directional || sun.shadows == LightShadows.None)
+        {
+            return;
+        }
+
+        Vector3 ray = sun.transform.forward;
+        if (ray.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        selfShadowRay = ray.normalized;
+        hasSelfShadowLight = true;
+    }
+
+    void CaptureUrpSelfShadowLight(ref RenderingData renderingData)
+    {
+        hasSelfShadowLight = false;
+        int lightIndex = renderingData.lightData.mainLightIndex;
+        if (lightIndex < 0 || lightIndex >= renderingData.lightData.visibleLights.Length)
+        {
+            return;
+        }
+
+        VisibleLight visibleLight = renderingData.lightData.visibleLights[lightIndex];
+        if (visibleLight.lightType != LightType.Directional || visibleLight.light == null || visibleLight.light.shadows == LightShadows.None)
+        {
+            return;
+        }
+
+        Vector3 ray = visibleLight.localToWorldMatrix.GetColumn(2);
+        if (ray.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        selfShadowRay = ray.normalized;
+        hasSelfShadowLight = true;
+    }
+
+    bool TryBuildAuthoringShadowConstants(ref RenderingData renderingData, Vector3 cameraPosition)
+    {
+        authoringCascadeCount = 0;
+        if (!renderingData.shadowData.supportsMainLightShadows)
+        {
+            return false;
+        }
+
+        int lightIndex = renderingData.lightData.mainLightIndex;
+        if (lightIndex < 0 || lightIndex >= renderingData.lightData.visibleLights.Length)
+        {
+            return false;
+        }
+
+        VisibleLight visibleLight = renderingData.lightData.visibleLights[lightIndex];
+        Light light = visibleLight.light;
+        if (light == null || light.shadows == LightShadows.None || visibleLight.lightType != LightType.Directional)
+        {
+            return false;
+        }
+
+        Bounds ignoredBounds;
+        if (!renderingData.cullResults.GetShadowCasterBounds(lightIndex, out ignoredBounds))
+        {
+            return false;
+        }
+
+        int shadowmapWidth = renderingData.shadowData.mainLightShadowmapWidth;
+        int shadowmapHeight = renderingData.shadowData.mainLightShadowmapHeight;
+        int cascadeCount = renderingData.shadowData.mainLightShadowCascadesCount;
+        if (shadowmapWidth <= 0 || shadowmapHeight <= 0 || cascadeCount <= 0)
+        {
+            return false;
+        }
+
+        cascadeCount = Mathf.Min(cascadeCount, MaxShadowCascades);
+        int renderTargetHeight = cascadeCount == 2 ? shadowmapHeight >> 1 : shadowmapHeight;
+        int shadowResolution = ShadowUtils.GetMaxTileResolutionInAtlas(shadowmapWidth, shadowmapHeight, cascadeCount);
+        Matrix4x4 cameraOffset = Matrix4x4.Translate(cameraPosition);
+        for (int cascadeIndex = 0; cascadeIndex < MaxShadowCascades; cascadeIndex++)
+        {
+            worldCascadeSpheres[cascadeIndex] = Vector4.zero;
+            relativeCascadeSpheres[cascadeIndex] = Vector4.zero;
+        }
+
+        for (int cascadeIndex = 0; cascadeIndex < cascadeCount; cascadeIndex++)
+        {
+            Vector4 splitDistance;
+            ShadowSliceData slice;
+            bool success = ShadowUtils.ExtractDirectionalLightMatrix(
+                ref renderingData.cullResults,
+                ref renderingData.shadowData,
+                lightIndex,
+                cascadeIndex,
+                shadowmapWidth,
+                renderTargetHeight,
+                shadowResolution,
+                light.shadowNearPlane,
+                out splitDistance,
+                out slice);
+            if (!success)
+            {
+                return false;
+            }
+
+            worldShadowMatrices[cascadeIndex] = slice.shadowTransform;
+            relativeShadowMatrices[cascadeIndex] = slice.shadowTransform * cameraOffset;
+            worldCascadeSpheres[cascadeIndex] = splitDistance;
+            splitDistance.x -= cameraPosition.x;
+            splitDistance.y -= cameraPosition.y;
+            splitDistance.z -= cameraPosition.z;
+            relativeCascadeSpheres[cascadeIndex] = splitDistance;
+        }
+
+        Matrix4x4 noOpShadowMatrix = Matrix4x4.zero;
+        noOpShadowMatrix.m22 = SystemInfo.usesReversedZBuffer ? 1f : 0f;
+        for (int cascadeIndex = cascadeCount; cascadeIndex <= MaxShadowCascades; cascadeIndex++)
+        {
+            worldShadowMatrices[cascadeIndex] = noOpShadowMatrix;
+            relativeShadowMatrices[cascadeIndex] = noOpShadowMatrix;
+        }
+
+        authoringCascadeCount = cascadeCount;
+        return true;
+    }
+
+    void PushMainLightShadowGlobals(CommandBuffer buffer, bool cameraRelative)
+    {
+        buffer.SetGlobalMatrixArray(MainLightWorldToShadowId, cameraRelative ? relativeShadowMatrices : worldShadowMatrices);
+        if (authoringCascadeCount <= 1)
+        {
+            return;
+        }
+
+        Vector4[] spheres = cameraRelative ? relativeCascadeSpheres : worldCascadeSpheres;
+        buffer.SetGlobalVector(CascadeSphere0Id, spheres[0]);
+        buffer.SetGlobalVector(CascadeSphere1Id, spheres[1]);
+        buffer.SetGlobalVector(CascadeSphere2Id, spheres[2]);
+        buffer.SetGlobalVector(CascadeSphere3Id, spheres[3]);
+    }
+
+    void BindSelfShadowGlobals(CommandBuffer buffer, RenderTexture shadowMap)
+    {
+        buffer.SetGlobalFloat(LocalSelfShadowEnabledId, selfShadowActive ? 1f : 0f);
+        if (!selfShadowActive || shadowMap == null)
+        {
+            return;
+        }
+
+        buffer.SetGlobalTexture(LocalSelfShadowMapId, shadowMap);
+        buffer.SetGlobalMatrix(LocalSelfShadowMatrixId, selfShadowMatrix);
+        buffer.SetGlobalFloat(LocalSelfShadowNormalBiasId, selfShadowNormalBias);
+    }
+
+    void BuildSelfShadowBuffer(
+        CameraBuffers buffers,
+        Camera camera,
+        Matrix4x4 localToRelativeWorld,
+        Vector3 relativeOrigin,
+        Matrix4x4 restoreView,
+        Matrix4x4 restoreProjection)
+    {
+        selfShadowActive = false;
+        if (!hasSelfShadowLight || selfShadowMaterial == null || !EnsureSelfShadowMap(buffers))
+        {
+            return;
+        }
+
+        int shadowPass = selfShadowMaterial.FindPass("LOCAL_SHADOW");
+        if (shadowPass < 0)
+        {
+            return;
+        }
+
+        float radius = Mathf.Max(1f, EstimateLocalRadius());
+        float extent = radius * 1.1f;
+        float lightDistance = extent * 2f;
+        float nearPlane = Mathf.Max(0.05f, lightDistance - extent * 1.25f);
+        float farPlane = lightDistance + extent * 1.25f;
+        Vector3 ray = selfShadowRay;
+        Vector3 up = Mathf.Abs(Vector3.Dot(ray, Vector3.up)) > 0.99f ? Vector3.forward : Vector3.up;
+        Vector3 lightPosition = relativeOrigin - ray * lightDistance;
+        Matrix4x4 lightToWorld = Matrix4x4.TRS(lightPosition, Quaternion.LookRotation(ray, up), Vector3.one);
+        Matrix4x4 lightView = Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) * lightToWorld.inverse;
+        Matrix4x4 ortho = Matrix4x4.Ortho(-extent, extent, -extent, extent, nearPlane, farPlane);
+        selfShadowMatrix = LocalShadowTransform(ortho, lightView);
+        selfShadowNormalBias = extent * 4f / SelfShadowResolution;
+
+        CommandBuffer buffer = buffers.shadow;
+        buffer.SetRenderTarget(buffers.shadowMap);
+        buffer.SetViewport(new Rect(0f, 0f, SelfShadowResolution, SelfShadowResolution));
+        buffer.ClearRenderTarget(true, false, Color.black, 1f);
+        buffer.SetViewProjectionMatrices(lightView, ortho);
+        buffer.SetGlobalDepthBias(1f, 2.5f);
+        buffer.SetGlobalMatrix(LocalRelativeWorldId, localToRelativeWorld);
+        bool drew = DrawSelfShadowCasters(buffer, localToRelativeWorld, shadowPass);
+        buffer.SetGlobalDepthBias(0f, 0f);
+        RestoreCameraTargets(buffer, camera, restoreView, restoreProjection);
+        if (!drew)
+        {
+            buffer.Clear();
+            return;
+        }
+
+        selfShadowActive = true;
+    }
+
+    bool DrawSelfShadowCasters(CommandBuffer buffer, Matrix4x4 localToRelativeWorld, int shadowPass)
+    {
+        bool drew = false;
+        for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+        {
+            RendererEntry entry = renderers[rendererIndex];
+            if (entry.source == null || entry.mesh == null || !entry.source.enabled || !entry.source.gameObject.activeInHierarchy)
+            {
+                continue;
+            }
+
+            if (entry.source.shadowCastingMode == ShadowCastingMode.Off)
+            {
+                continue;
+            }
+
+            int subMeshCount = entry.mesh.subMeshCount;
+            for (int subMeshIndex = 0; subMeshIndex < subMeshCount; subMeshIndex++)
+            {
+                if (!CastsSelfShadow(entry, subMeshIndex))
+                {
+                    continue;
+                }
+
+                drawProperties.Clear();
+                drawProperties.SetMatrix(LocalRelativeWorldId, localToRelativeWorld);
+                drawProperties.SetMatrix(MeshToRootId, entry.skinned ? Matrix4x4.identity : entry.meshToRoot);
+                drawProperties.SetFloat(SkinningId, entry.skinned ? 1f : 0f);
+                drawProperties.SetFloat(HasBlendWeightsId, entry.hasBlendWeights ? 1f : 0f);
+                drawProperties.SetFloat(BlendWeightDimensionId, entry.blendWeightDimension);
+                if (entry.skinned && entry.localBoneMatrices != null)
+                {
+                    drawProperties.SetMatrixArray(LocalBoneMatricesId, entry.localBoneMatrices);
+                }
+
+                buffer.DrawMesh(entry.mesh, Matrix4x4.identity, selfShadowMaterial, subMeshIndex, shadowPass, drawProperties);
+                drew = true;
+            }
+        }
+
+        return drew;
+    }
+
+    static bool CastsSelfShadow(RendererEntry entry, int subMeshIndex)
+    {
+        Material material = MaterialAt(entry.materials, subMeshIndex);
+        if (material != null && material.renderQueue < (int)RenderQueue.Transparent)
+        {
+            return true;
+        }
+
+        Material authoringMaterial = MaterialAt(entry.authoringMaterials, subMeshIndex);
+        return authoringMaterial != null && authoringMaterial.renderQueue < (int)RenderQueue.Transparent;
+    }
+
+    float EstimateLocalRadius()
+    {
+        float radius = 1f;
+        for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+        {
+            RendererEntry entry = renderers[rendererIndex];
+            if (entry.source == null || entry.mesh == null || !entry.source.enabled || !entry.source.gameObject.activeInHierarchy)
+            {
+                continue;
+            }
+
+            Bounds bounds = entry.mesh.bounds;
+            SkinnedMeshRenderer skinned = entry.source as SkinnedMeshRenderer;
+            if (skinned != null)
+            {
+                bounds = skinned.localBounds;
+            }
+
+            Matrix4x4 toRoot = entry.meshToRoot;
+            if (entry.skinned)
+            {
+                Matrix4x4 rendererToRoot;
+                toRoot = TryBuildLocalToRoot(entry.source.transform, out rendererToRoot)
+                    ? rendererToRoot
+                    : Matrix4x4.identity;
+            }
+
+            Vector3 center = toRoot.MultiplyPoint3x4(bounds.center);
+            float reach = center.magnitude
+                + toRoot.MultiplyVector(new Vector3(bounds.extents.x, 0f, 0f)).magnitude
+                + toRoot.MultiplyVector(new Vector3(0f, bounds.extents.y, 0f)).magnitude
+                + toRoot.MultiplyVector(new Vector3(0f, 0f, bounds.extents.z)).magnitude;
+            if (reach > radius)
+            {
+                radius = reach;
+            }
+        }
+
+        return radius;
+    }
+
+    static Matrix4x4 LocalShadowTransform(Matrix4x4 projection, Matrix4x4 view)
+    {
+        if (SystemInfo.usesReversedZBuffer)
+        {
+            projection.m20 = -projection.m20;
+            projection.m21 = -projection.m21;
+            projection.m22 = -projection.m22;
+            projection.m23 = -projection.m23;
+        }
+
+        Matrix4x4 worldToShadow = projection * view;
+        Matrix4x4 textureScaleAndBias = Matrix4x4.identity;
+        textureScaleAndBias.m00 = 0.5f;
+        textureScaleAndBias.m11 = 0.5f;
+        textureScaleAndBias.m22 = 0.5f;
+        textureScaleAndBias.m03 = 0.5f;
+        textureScaleAndBias.m13 = 0.5f;
+        textureScaleAndBias.m23 = 0.5f;
+        return textureScaleAndBias * worldToShadow;
+    }
+
+    void RestoreCameraTargets(CommandBuffer buffer, Camera camera, Matrix4x4 restoreView, Matrix4x4 restoreProjection)
+    {
+        if (restoreUrpTargets && urpColorTarget != null && urpDepthTarget != null)
+        {
+            CoreUtils.SetRenderTarget(buffer, urpColorTarget, urpDepthTarget, ClearFlag.None, Color.black);
+        }
+        else if (restoreUrpTargets && urpColorTarget != null)
+        {
+            CoreUtils.SetRenderTarget(buffer, urpColorTarget, ClearFlag.None, Color.black);
+        }
+        else
+        {
+            buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            buffer.SetViewport(camera.pixelRect);
+        }
+
+        buffer.SetViewProjectionMatrices(restoreView, restoreProjection);
+    }
+
+    bool EnsureSelfShadowMap(CameraBuffers buffers)
+    {
+        if (buffers.shadowMap != null)
+        {
+            return true;
+        }
+
+        if (!SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.Shadowmap))
+        {
+            return false;
+        }
+
+        RenderTextureDescriptor descriptor = new RenderTextureDescriptor(
+            SelfShadowResolution,
+            SelfShadowResolution,
+            RenderTextureFormat.Shadowmap,
+            16);
+        descriptor.shadowSamplingMode = ShadowSamplingMode.CompareDepths;
+        descriptor.msaaSamples = 1;
+        RenderTexture shadowMap = new RenderTexture(descriptor);
+        shadowMap.name = "Local ModelView Self Shadow";
+        shadowMap.hideFlags = HideFlags.HideAndDontSave;
+        shadowMap.filterMode = FilterMode.Bilinear;
+        shadowMap.wrapMode = TextureWrapMode.Clamp;
+        shadowMap.Create();
+        if (!shadowMap.IsCreated())
+        {
+            Destroy(shadowMap);
+            return false;
+        }
+
+        buffers.shadowMap = shadowMap;
+        return true;
+    }
+
+    void ReleaseShadowMap(CameraBuffers buffers)
+    {
+        if (buffers.shadowMap == null)
+        {
+            return;
+        }
+
+        buffers.shadowMap.Release();
+        Destroy(buffers.shadowMap);
+        buffers.shadowMap = null;
+    }
+
+    void ReleaseSelfShadowResources()
+    {
+        for (int i = 0; i < cameraBuffers.Count; i++)
+        {
+            ReleaseShadowMap(cameraBuffers[i]);
+        }
+
+        if (selfShadowMaterial != null)
+        {
+            Destroy(selfShadowMaterial);
+            selfShadowMaterial = null;
         }
     }
 
@@ -1175,6 +1670,17 @@ public sealed class CharacterLocalModelView : MonoBehaviour
         return transparent ? buffers.transparent : buffers.opaque;
     }
 
+    internal CommandBuffer GetSelfShadowBuffer(Camera camera)
+    {
+        CameraBuffers buffers = FindBuffers(camera);
+        if (buffers == null || !appliedLocalMode)
+        {
+            return null;
+        }
+
+        return buffers.shadow;
+    }
+
     bool UpdateLocalBoneMatrices()
     {
         for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
@@ -1235,14 +1741,16 @@ public sealed class CharacterLocalModelView : MonoBehaviour
     {
         for (int i = 0; i < cameraBuffers.Count; i++)
         {
-            cameraBuffers[i].opaque.Clear();
-            cameraBuffers[i].transparent.Clear();
+        cameraBuffers[i].shadow.Clear();
+        cameraBuffers[i].opaque.Clear();
+        cameraBuffers[i].transparent.Clear();
         }
     }
 
     void ReleaseAssets()
     {
         ReleaseRendererMaterials();
+        ReleaseSelfShadowResources();
         renderers.Clear();
         initialized = false;
     }

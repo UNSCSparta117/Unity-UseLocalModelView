@@ -24,7 +24,7 @@ Docs/Use-Local-Model-View.md
 
 `CharacterLocalModelView` 挂在角色或载具根节点上。把要绘制的相机拖进组件的 **Cameras**。这些相机必须是根节点的子物体。不要留空后指望自动收集，小地图和画中画相机不该画这套局部网格。玩家生成之后才有的相机，调用 `SetCameras` 绑定并重建缓冲。
 
-根下的 `SkinnedMeshRenderer` 和 `MeshRenderer` 会被接管：开启后可见像素改由局部绘制，原渲染器改为只投射阴影。根下暂时没有网格也可以先挂上组件，武器实例化之后会自动收进来。只切换已有网格的显隐不会重建材质；增删网格才会。
+根下的 `SkinnedMeshRenderer` 和 `MeshRenderer` 会被接管：开启后可见像素改由局部绘制，原渲染器改为只投射阴影。自定义 Shader 的自身阴影来自一张相机相对的 1024 阴影图。保留原 Shader 的网格在绘制期间使用本帧的相机相对级联矩阵，场景阴影图仍由 URP 生成。根下暂时没有网格也可以先挂上组件，武器实例化之后会自动收进来。只切换已有网格的显隐不会重建材质；增删网格才会。
 
 - 蒙皮网格需要 BlendIndices，骨骼不超过 128 根，每顶点最多 4 个权重。
 - URP Lit 刚性网格走 `OperationMaverick/CharacterLocalModelView` 的 PBR。没勾选 Emission 的材质不会把残留的自发光颜色画出来。

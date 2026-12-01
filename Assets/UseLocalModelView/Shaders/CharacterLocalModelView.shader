@@ -33,6 +33,98 @@ Shader "OperationMaverick/CharacterLocalModelView"
 
         Pass
         {
+            Name "LOCAL_SHADOW"
+            Tags { "LightMode"="SRPDefaultUnlit" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex shadowVert
+            #pragma fragment shadowFrag
+
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+            float4x4 _MeshToRoot;
+            float4x4 _LocalRelativeWorld;
+            float4x4 _LocalBoneMatrices[128];
+            float _Skinning;
+            float _HasBlendWeights;
+            float _BlendWeightDimension;
+
+            struct appdata
+            {
+                float4 vertex : POSITION;
+                float3 normal : NORMAL;
+                float4 tangent : TANGENT;
+                float4 blendWeights : BLENDWEIGHTS;
+                float4 blendIndices : BLENDINDICES;
+            };
+
+            void SkinVertex(appdata input, out float4 rootPosition)
+            {
+                float4 weights = float4(1.0, 0.0, 0.0, 0.0);
+                int4 indices = int4(0, 0, 0, 0);
+                if (_HasBlendWeights > 0.5)
+                {
+                    weights = input.blendWeights;
+                    indices = (int4)(input.blendIndices + 0.5);
+                    if (_BlendWeightDimension < 1.5)
+                    {
+                        weights.yzw = 0.0;
+                    }
+                    else if (_BlendWeightDimension < 2.5)
+                    {
+                        weights.zw = 0.0;
+                    }
+                    else if (_BlendWeightDimension < 3.5)
+                    {
+                        weights.w = 0.0;
+                    }
+
+                    weights /= max(dot(weights, float4(1.0, 1.0, 1.0, 1.0)), 0.00001);
+                }
+
+                rootPosition =
+                    mul(_LocalBoneMatrices[indices.x], input.vertex) * weights.x +
+                    mul(_LocalBoneMatrices[indices.y], input.vertex) * weights.y +
+                    mul(_LocalBoneMatrices[indices.z], input.vertex) * weights.z +
+                    mul(_LocalBoneMatrices[indices.w], input.vertex) * weights.w;
+            }
+
+            float4 shadowVert(appdata input) : SV_POSITION
+            {
+                float4 rootPosition;
+                if (_Skinning > 0.5)
+                {
+                    SkinVertex(input, rootPosition);
+                }
+                else
+                {
+                    rootPosition = mul(_MeshToRoot, input.vertex);
+                }
+
+                float3 relative = mul(_LocalRelativeWorld, rootPosition).xyz;
+                float4 positionCS = mul(UNITY_MATRIX_VP, float4(relative, 1.0));
+                #if UNITY_REVERSED_Z
+                    positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+                #else
+                    positionCS.z = max(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+                #endif
+                return positionCS;
+            }
+
+            half4 shadowFrag() : SV_Target
+            {
+                return 0;
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
             Name "LOCAL_MV"
             Tags { "LightMode"="SRPDefaultUnlit" }
             Cull Back
@@ -43,7 +135,6 @@ Shader "OperationMaverick/CharacterLocalModelView"
             #pragma target 4.5
             #pragma vertex vert
             #pragma fragment frag
-            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
             #pragma multi_compile_fragment _ _ADDITIONAL_LIGHT_SHADOWS
             #pragma multi_compile_fog
@@ -65,6 +156,8 @@ Shader "OperationMaverick/CharacterLocalModelView"
             SAMPLER(sampler_LocalReflectionCube);
             TEXTURECUBE(_LocalDefaultReflectionCube);
             SAMPLER(sampler_LocalDefaultReflectionCube);
+            TEXTURE2D_SHADOW(_LocalSelfShadowMap);
+            SAMPLER_CMP(sampler_LocalSelfShadowMap);
 
             float4 _BaseMap_ST;
             float4 _BumpMap_ST;
@@ -110,6 +203,9 @@ Shader "OperationMaverick/CharacterLocalModelView"
             float4 _LocalProbeSHC;
             float _HasBlendWeights;
             float _BlendWeightDimension;
+            float4x4 _LocalSelfShadowMatrix;
+            float _LocalSelfShadowEnabled;
+            float _LocalSelfShadowNormalBias;
 
             struct appdata
             {
@@ -323,45 +419,22 @@ Shader "OperationMaverick/CharacterLocalModelView"
                 return max(firstOrder + secondOrder, 0.0);
             }
 
-            float4x4 CameraRelativeShadowMatrix(float4x4 worldToShadow)
+            half SampleSelfShadow(float3 positionRWS, float3 normalWS)
             {
-                float4x4 cameraOffset = float4x4(
-                    float4(1.0, 0.0, 0.0, _LocalCameraWorldPosition.x),
-                    float4(0.0, 1.0, 0.0, _LocalCameraWorldPosition.y),
-                    float4(0.0, 0.0, 1.0, _LocalCameraWorldPosition.z),
-                    float4(0.0, 0.0, 0.0, 1.0));
-                return mul(worldToShadow, cameraOffset);
-            }
+                if (_LocalSelfShadowEnabled < 0.5)
+                {
+                    return 1.0h;
+                }
 
-            float4 CameraRelativeMainLightShadowCoord(float3 positionRWS)
-            {
-                #if defined(_MAIN_LIGHT_SHADOWS_CASCADE)
-                    float4 sphere0 = _CascadeShadowSplitSpheres0;
-                    float4 sphere1 = _CascadeShadowSplitSpheres1;
-                    float4 sphere2 = _CascadeShadowSplitSpheres2;
-                    float4 sphere3 = _CascadeShadowSplitSpheres3;
-                    sphere0.xyz -= _LocalCameraWorldPosition;
-                    sphere1.xyz -= _LocalCameraWorldPosition;
-                    sphere2.xyz -= _LocalCameraWorldPosition;
-                    sphere3.xyz -= _LocalCameraWorldPosition;
-                    float3 fromCenter0 = positionRWS - sphere0.xyz;
-                    float3 fromCenter1 = positionRWS - sphere1.xyz;
-                    float3 fromCenter2 = positionRWS - sphere2.xyz;
-                    float3 fromCenter3 = positionRWS - sphere3.xyz;
-                    float4 distances2 = float4(
-                        dot(fromCenter0, fromCenter0),
-                        dot(fromCenter1, fromCenter1),
-                        dot(fromCenter2, fromCenter2),
-                        dot(fromCenter3, fromCenter3));
-                    half4 weights = half4(distances2 < _CascadeShadowSplitSphereRadii);
-                    weights.yzw = saturate(weights.yzw - weights.xyz);
-                    half cascadeIndex = half(4.0) - dot(weights, half4(4.0, 3.0, 2.0, 1.0));
-                    return mul(CameraRelativeShadowMatrix(_MainLightWorldToShadow[cascadeIndex]), float4(positionRWS, 1.0));
-                #elif defined(_MAIN_LIGHT_SHADOWS)
-                    return mul(CameraRelativeShadowMatrix(_MainLightWorldToShadow[0]), float4(positionRWS, 1.0));
-                #else
-                    return float4(0.0, 0.0, 0.0, 0.0);
-                #endif
+                float3 biased = positionRWS + normalWS * _LocalSelfShadowNormalBias;
+                float4 coord = mul(_LocalSelfShadowMatrix, float4(biased, 1.0));
+                coord.xyz /= max(coord.w, 1e-5);
+                if (any(coord.xy < 0.0) || any(coord.xy > 1.0) || coord.z < 0.0 || coord.z > 1.0)
+                {
+                    return 1.0h;
+                }
+
+                return SAMPLE_TEXTURE2D_SHADOW(_LocalSelfShadowMap, sampler_LocalSelfShadowMap, coord.xyz);
             }
 
             half4 frag(v2f input) : SV_Target
@@ -411,9 +484,8 @@ Shader "OperationMaverick/CharacterLocalModelView"
                 surface.emission = emission;
                 surface.alpha = albedoSample.a;
 
-                float4 shadowCoord = CameraRelativeMainLightShadowCoord(input.positionRWS);
-                half4 shadowMask = half4(1.0h, 1.0h, 1.0h, 1.0h);
-                Light mainLight = GetMainLight(shadowCoord, input.positionRWS, shadowMask);
+                Light mainLight = GetMainLight();
+                mainLight.shadowAttenuation = SampleSelfShadow(input.positionRWS, normalWS);
 
                 float3 reflectionDirection = reflect(-viewDirectionWS, normalWS);
                 float3 localReflectionDirection = BoxProjectLocalReflection(reflectionDirection, input.positionRWS);

@@ -30,6 +30,15 @@ public sealed class CharacterLocalModelViewRendererFeature : ScriptableRendererF
                 }
 
                 instance.PrepareCameraForRender(camera, ref renderingData);
+                if (!transparent)
+                {
+                    CommandBuffer shadow = instance.GetSelfShadowBuffer(camera);
+                    if (shadow != null && shadow.sizeInBytes > 0)
+                    {
+                        context.ExecuteCommandBuffer(shadow);
+                    }
+                }
+
                 CommandBuffer commands = instance.GetCameraBuffer(camera, transparent);
                 if (commands == null || commands.sizeInBytes == 0)
                 {
